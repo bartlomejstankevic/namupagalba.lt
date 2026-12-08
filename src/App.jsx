@@ -16,30 +16,200 @@ import {
 } from 'lucide-react';
 import { supabase } from './supabase';
 
-async function saveUzklausaToSupabase(jobObj) {
+// ============================================================================
+// SUPABASE UŽKLAUSŲ SAUGOJIMAS IR UŽKROVIMAS
+// ============================================================================
+
+const META_PREFIX = '__NP_META__:';
+
+function encodeZinuteWithMeta(jobObj) {
+  const plainText = `${jobObj.title ? jobObj.title + ' — ' : ''}${jobObj.description || ''}${
+    jobObj.city ? ` (${jobObj.city}${jobObj.district ? ', ' + jobObj.district : ''})` : ''
+  }`;
+  const meta = {
+    v: 1,
+    title: jobObj.title || '',
+    category: jobObj.category || 'Kita',
+    customCategoryText: jobObj.customCategoryText || '',
+    city: jobObj.city || 'Vilnius',
+    district: jobObj.district || '',
+    preferredTime: jobObj.preferredTime || 'Kuo greičiau / Šiandien',
+    description: jobObj.description || '',
+    createdAtMs: jobObj.createdAtMs || Date.now(),
+    status: jobObj.status || 'laukiama_pasiulymu'
+  };
+  return `${plainText}\n${META_PREFIX}${JSON.stringify(meta)}`;
+}
+
+function decodeSupabaseRowToJob(row) {
+  const rawZinute = String(row.zinute || '');
+  const metaIdx = rawZinute.indexOf(META_PREFIX);
+  let meta = null;
+  let visibleText = rawZinute;
+
+  if (metaIdx !== -1) {
+    visibleText = rawZinute.slice(0, metaIdx).trim();
+    const jsonStr = rawZinute.slice(metaIdx + META_PREFIX.length).trim();
+    try {
+      meta = JSON.parse(jsonStr);
+    } catch (_) {
+      meta = null;
+    }
+  }
+
+  const createdAtMs =
+    typeof meta?.createdAtMs === 'number'
+      ? meta.createdAtMs
+      : row.created_at
+      ? Date.parse(row.created_at) || Date.now()
+      : Date.now();
+
+  let parsedCity = meta?.city || 'Vilnius';
+  let parsedDistrict = meta?.district || '';
+  let parsedTitle = meta?.title || '';
+  let parsedDescription = meta?.description || '';
+
+  if (!meta) {
+    const cityMatch = visibleText.match(/\(([^(),]+)(?:,\s*([^)]+))?\)\s*$/);
+    if (cityMatch) {
+      parsedCity = cityMatch[1].trim() || 'Vilnius';
+      parsedDistrict = (cityMatch[2] || '').trim();
+    }
+    const cleanBody = visibleText.replace(/\s*\([^()]+\)\s*$/, '').trim();
+    const dashParts = cleanBody.split(' — ');
+    if (dashParts.length > 1) {
+      parsedTitle = dashParts[0].trim();
+      parsedDescription = dashParts.slice(1).join(' — ').trim();
+    } else {
+      parsedTitle = cleanBody.slice(0, 70) || 'Nauja užklausa';
+      parsedDescription = cleanBody;
+    }
+  }
+
+  const rawPaslauga = String(row.paslauga || '').trim();
+  const knownCategories = [
+    'Smulkūs remonto darbai',
+    'Santechnika',
+    'Elektra',
+    'Baldų surinkimas',
+    'Namų tvarkymas',
+    'Baldų valymas',
+    'Buitinė technika'
+  ];
+  const isKnown = knownCategories.includes(rawPaslauga);
+  const category =
+    meta?.category || (isKnown ? rawPaslauga : rawPaslauga ? 'Kita' : 'Smulkūs remonto darbai');
+  const customCategoryText =
+    meta?.customCategoryText || (!isKnown && rawPaslauga ? rawPaslauga : '');
+
+  return {
+    id: row.id ? `sb-${row.id}` : `sb-${createdAtMs}`,
+    supabaseId: row.id ?? null,
+    createdAtMs,
+    title: parsedTitle || 'Nauja užklausa',
+    category,
+    customCategoryText,
+    city: parsedCity,
+    district: parsedDistrict,
+    preferredTime: meta?.preferredTime || 'Kuo greičiau / Šiandien',
+    description: parsedDescription || visibleText,
+    clientName: row.vardas || 'Klientas',
+    clientPhone: row.telefonas || '',
+    photo1Name: '',
+    photo1Url: '',
+    createdAt: formatRelativeTimeLt(createdAtMs),
+    status:
+      row.busena === 'pasirinktas_meistras'
+        ? 'pasirinktas_meistras'
+        : meta?.status || 'laukiama_pasiulymu',
+    selectedMasterId: null,
+    offers: []
+  };
+}
+
+function formatRelativeTimeLt(ms) {
+  const diffSec = Math.max(0, Math.floor((Date.now() - Number(ms || Date.now())) / 1000));
+  if (diffSec < 60) return 'Ką tik';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `Prieš ${diffMin} min.`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `Prieš ${diffHours} val.`;
+  const diffDays = Math.floor(diffHours / 24);
+  return `Prieš ${diffDays} d.`;
+}
+
+async function saveUzklausaToSupabase(jobObj, onNotify) {
   try {
-    const { error } = await supabase.from('uzklausos').insert([
-      {
-        vardas: jobObj.clientName || 'Klientas',
-        telefonas: jobObj.clientPhone || '',
-        el_pastas: null,
-        paslauga:
-          jobObj.category === 'Kita' && jobObj.customCategoryText
-            ? jobObj.customCategoryText
-            : jobObj.category || null,
-        zinute: `${jobObj.title ? jobObj.title + ' — ' : ''}${jobObj.description || ''}${
-          jobObj.city ? ` (${jobObj.city}${jobObj.district ? ', ' + jobObj.district : ''})` : ''
-        }`,
-        busena: 'nauja'
-      }
-    ]);
+    const payload = {
+      vardas: jobObj.clientName || 'Klientas',
+      telefonas: jobObj.clientPhone || '',
+      el_pastas: null,
+      paslauga:
+        jobObj.category === 'Kita' && jobObj.customCategoryText
+          ? jobObj.customCategoryText
+          : jobObj.category || null,
+      zinute: encodeZinuteWithMeta(jobObj),
+      busena: 'nauja'
+    };
+
+    const { data, error } = await supabase
+      .from('uzklausos')
+      .insert([payload])
+      .select()
+      .maybeSingle();
+
     if (error) {
       console.error('Nepavyko įrašyti į Supabase užklausos:', error);
+      if (onNotify) {
+        onNotify(
+          `Nepavyko išsaugoti į duomenų bazę (${error.message || 'patikrinkite Supabase RLS / lentelę'}).`,
+          'error'
+        );
+      }
+      return null;
     }
+
+    return data || null;
   } catch (err) {
     console.error('Klaida siunčiant į Supabase:', err);
+    if (onNotify) {
+      onNotify('Ryšio klaida bandant išsaugoti užklausą į Supabase.', 'error');
+    }
+    return null;
   }
 }
+
+async function fetchUzklausosFromSupabase() {
+  try {
+    const { data, error } = await supabase
+      .from('uzklausos')
+      .select('*')
+      .order('id', { ascending: false });
+
+    if (error) {
+      console.error('Nepavyko nuskaityti užklausų iš Supabase:', error);
+      return null;
+    }
+
+    return Array.isArray(data) ? data.map(decodeSupabaseRowToJob) : [];
+  } catch (err) {
+    console.error('Klaida skaitant užklausas iš Supabase:', err);
+    return null;
+  }
+}
+
+async function deleteUzklausaFromSupabase(supabaseId) {
+  if (supabaseId === null || supabaseId === undefined) return;
+  try {
+    const { error } = await supabase.from('uzklausos').delete().eq('id', supabaseId);
+    if (error) {
+      console.error('Nepavyko ištrinti užklausos iš Supabase:', error);
+    }
+  } catch (err) {
+    console.error('Klaida trinant užklausą iš Supabase:', err);
+  }
+}
+
 // ============================================================================
 // PRADINIAI DUOMENYS (MVP PROTOTIPAS)
 // ============================================================================
@@ -296,11 +466,10 @@ const INITIAL_JOBS = [
 ];
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
-
-// Ištrintos meistrų paskyros: 30 d. galima atkurti, tiek pat laiko telefonas užblokuotas naujai registracijai
 const DELETION_GRACE_DAYS = 30;
 const DELETION_GRACE_MS = DELETION_GRACE_DAYS * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
 const imageFileToDataUrl = (file, maxSize, onDone, onError) => {
   const reader = new FileReader();
   reader.onerror = () => onError && onError();
@@ -319,6 +488,7 @@ const imageFileToDataUrl = (file, maxSize, onDone, onError) => {
   };
   reader.readAsDataURL(file);
 };
+
 const normPhone = (p) => {
   let d = String(p || '').replace(/\D/g, '');
   if (d.startsWith('00')) d = d.slice(2);
@@ -469,11 +639,10 @@ const LEGAL_DOCS = {
 // ============================================================================
 
 export default function App() {
-  // --- PAGRINDINĖ NAVIGACIJA IR REŽIMAI ---
-  const [activeView, setActiveView] = useState('home'); // 'home' | 'client' | 'master' | 'admin'
-  const [clientSubView, setClientSubView] = useState('form'); // 'form' | 'orders' | 'support'
+  const [activeView, setActiveView] = useState('home');
+  const [clientSubView, setClientSubView] = useState('form');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [activeLegalDoc, setActiveLegalDoc] = useState(null); // null | 'gdpr' | 'terms' | 'cookies'
+  const [activeLegalDoc, setActiveLegalDoc] = useState(null);
   const [cookieConsent, setCookieConsent] = useState(() => {
     try {
       const raw = window.localStorage.getItem('np_cookie_consent_v1');
@@ -483,6 +652,7 @@ export default function App() {
     }
   });
   const [cookieSettingsOpen, setCookieSettingsOpen] = useState(false);
+
   const saveCookieConsent = (choice) => {
     const value = {
       necessary: true,
@@ -495,14 +665,14 @@ export default function App() {
     try {
       window.localStorage.setItem('np_cookie_consent_v1', JSON.stringify(value));
     } catch (err) {
-      /* naršyklė neleidžia saugoti – pasirinkimas galioja tik šiai sesijai */
+      /* naršyklė neleidžia saugoti */
     }
   };
+
   const [howItWorksModalOpen, setHowItWorksModalOpen] = useState(false);
 
-  // --- PRISIJUNGIMO PER TELEFONĄ + SMS KODĄ BŪSENA (KLIENTAS IR MEISTRAS) ---
   const [loginModalOpen, setLoginModalOpen] = useState(false);
-  const [loginRole, setLoginRole] = useState('client'); // 'client' | 'master'
+  const [loginRole, setLoginRole] = useState('client');
   const [loginPhoneInput, setLoginPhoneInput] = useState('');
   const [loginSmsSentCode, setLoginSmsSentCode] = useState('');
   const [loginSmsEnteredCode, setLoginSmsEnteredCode] = useState('');
@@ -512,20 +682,49 @@ export default function App() {
   const [clientSession, setClientSession] = useState({ name: '', phone: '' });
   const [isMasterLoggedIn, setIsMasterLoggedIn] = useState(false);
 
-  // --- KLIENTO UŽKLAUSOS SMS PATVIRTINIMO MODALO BŪSENA ---
   const [clientJobSmsModalOpen, setClientJobSmsModalOpen] = useState(false);
   const [pendingClientJobData, setPendingClientJobData] = useState(null);
   const [clientJobSmsSentCode, setClientJobSmsSentCode] = useState('');
   const [clientJobSmsEnteredCode, setClientJobSmsEnteredCode] = useState('');
   const [clientJobSmsError, setClientJobSmsError] = useState('');
 
-  // --- DUOMENŲ BŪSENOS ---
   const [categories, setCategories] = useState(INITIAL_CATEGORIES);
   const [masters, setMasters] = useState(INITIAL_MASTERS);
   const [jobs, setJobs] = useState(INITIAL_JOBS);
   const [transactions, setTransactions] = useState(INITIAL_TRANSACTIONS);
 
-  // Automatiškai pašaliname senesnius nei 7 dienų užsakymus
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const dbJobs = await fetchUzklausosFromSupabase();
+      if (!active || !Array.isArray(dbJobs)) return;
+
+      const cutoff = Date.now() - SEVEN_DAYS_MS;
+      const validDbJobs = dbJobs.filter((j) =>
+        typeof j.createdAtMs === 'number' ? j.createdAtMs > cutoff : true
+      );
+
+      setJobs((prev) => {
+        const merged = [...validDbJobs];
+        for (const item of prev) {
+          const exists = merged.some(
+            (m) =>
+              m.id === item.id ||
+              (item.supabaseId != null && m.supabaseId === item.supabaseId)
+          );
+          if (!exists) {
+            merged.push(item);
+          }
+        }
+        return merged.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+      });
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   useEffect(() => {
     const pruneExpiredJobs = () => {
       const cutoff = Date.now() - SEVEN_DAYS_MS;
@@ -544,14 +743,11 @@ export default function App() {
     return () => window.clearInterval(intervalId);
   }, []);
 
-  // --- PRANEŠIMŲ (TOAST) BŪSENA ---
   const [toast, setToast] = useState(null);
 
-  // --- PRADINIO PUSLAPIO GREITOS PAIEŠKOS BŪSENA ---
   const [heroCity, setHeroCity] = useState('Vilnius');
   const [heroCategory, setHeroCategory] = useState('Smulkūs remonto darbai');
 
-  // --- KLIENTO FORMINĖ BŪSENA ---
   const [jobForm, setJobForm] = useState({
     title: '',
     category: 'Smulkūs remonto darbai',
@@ -568,7 +764,6 @@ export default function App() {
   const [expandedCategoryDesc, setExpandedCategoryDesc] = useState(true);
   const [selectedCityFilter, setSelectedCityFilter] = useState('Visi');
 
-  // --- MEISTRO PROFILIO IR ATSILIEPIMŲ MODALŲ BŪSENOS ---
   const [profileModalMasterId, setProfileModalMasterId] = useState(null);
   const [reviewModalJob, setReviewModalJob] = useState(null);
   const [reviewForm, setReviewForm] = useState({
@@ -577,9 +772,8 @@ export default function App() {
     comment: ''
   });
 
-  // --- „TAPTI MEISTRU“ MODALAS IR SMS PATVIRTINIMO SRAUTAS ---
   const [becomeMasterOpen, setBecomeMasterOpen] = useState(false);
-  const [smsStep, setSmsStep] = useState('form'); // 'form' | 'verify'
+  const [smsStep, setSmsStep] = useState('form');
   const [generatedSmsCode, setGeneratedSmsCode] = useState('');
   const [enteredSmsCode, setEnteredSmsCode] = useState('');
   const [smsError, setSmsError] = useState('');
@@ -594,9 +788,8 @@ export default function App() {
     certified: false
   });
 
-  // --- MEISTRO KABINETO BŪSENOS ---
   const [currentMasterId, setCurrentMasterId] = useState('m-1');
-  const [masterSubTab, setMasterSubTab] = useState('orders'); // 'orders' | 'profile' | 'balance' | 'invoices' | 'support'
+  const [masterSubTab, setMasterSubTab] = useState('orders');
   const [confirmDeleteMasterAccount, setConfirmDeleteMasterAccount] = useState(false);
   const [selectedMasterJobId, setSelectedMasterJobId] = useState(null);
   const [hiddenJobIdsByMaster, setHiddenJobIdsByMaster] = useState({});
@@ -653,9 +846,8 @@ export default function App() {
   ]);
   const [adminReplyDrafts, setAdminReplyDrafts] = useState({});
 
-  // --- ADMINISTRATORIAUS BŪSENOS ---
   const [adminSubTab, setAdminSubTab] = useState('masters');
-  const [deletedMasters, setDeletedMasters] = useState([]); // { master, deletedAt, deletedBy, jobSnapshots }
+  const [deletedMasters, setDeletedMasters] = useState([]);
 
   useEffect(() => {
     const purge = () =>
@@ -668,12 +860,12 @@ export default function App() {
     const t = setInterval(purge, 60 * 1000);
     return () => clearInterval(t);
   }, []);
+
   const [adminMasterSearch, setAdminMasterSearch] = useState('');
   const [selectedAdminMasterId, setSelectedAdminMasterId] = useState(null);
   const [adminBalanceAdjustInput, setAdminBalanceAdjustInput] = useState('15');
   const [newCategoryName, setNewCategoryName] = useState('');
 
-  // --- REFS IR PAGALBINĖS FUNKCIJOS ---
   const howItWorksRef = useRef(null);
   const catalogSectionRef = useRef(null);
   const faqSectionRef = useRef(null);
@@ -746,10 +938,6 @@ export default function App() {
     scrollToSection(targetRef);
   };
 
-  // ==========================================================================
-  // PRISIJUNGIMAS PER TELEFONO NUMERĮ + SMS KODĄ (KLIENTAS IR MEISTRAS)
-  // ==========================================================================
-
   const currentMaster = useMemo(
     () => masters.find((m) => m.id === currentMasterId) || masters[0] || null,
     [masters, currentMasterId]
@@ -779,7 +967,7 @@ export default function App() {
 
     if (loginRole === 'master') {
       const foundMaster = masters.find(
-        (m) => m.phone.replace(/\s+/g, '') === cleanPhone.replace(/\s+/g, '')
+        (m) => normPhone(m.phone) === normPhone(cleanPhone)
       );
       if (!foundMaster) {
         setLoginError(
@@ -817,7 +1005,7 @@ export default function App() {
 
     if (loginRole === 'master') {
       const foundMaster =
-        masters.find((m) => m.phone.replace(/\s+/g, '') === cleanPhone.replace(/\s+/g, '')) ||
+        masters.find((m) => normPhone(m.phone) === normPhone(cleanPhone)) ||
         masters.find((m) => m.id === currentMasterId);
 
       if (!foundMaster) {
@@ -838,7 +1026,7 @@ export default function App() {
     }
 
     const existingJob = jobs.find(
-      (j) => j.clientPhone.replace(/\s+/g, '') === cleanPhone.replace(/\s+/g, '')
+      (j) => normPhone(j.clientPhone) === normPhone(cleanPhone)
     );
     const derivedName =
       (existingJob && existingJob.clientName) || jobForm.clientName.trim() || 'Klientas';
@@ -868,10 +1056,6 @@ export default function App() {
       notify('Atsijungėte nuo meistro kabineto.');
     }
   };
-
-  // ==========================================================================
-  // IŠVESTINIAI DUOMENYS (MEMOIZED)
-  // ==========================================================================
 
   const profileModalMaster = useMemo(
     () => masters.find((m) => m.id === profileModalMasterId) || null,
@@ -912,11 +1096,11 @@ export default function App() {
   }, [masters, adminMasterSearch]);
 
   const ownClientJobs = useMemo(() => {
-    const activePhone = (isClientLoggedIn ? clientSession.phone : jobForm.clientPhone || '')
-      .replace(/\s+/g, '')
-      .trim();
+    const activePhone = normPhone(
+      isClientLoggedIn ? clientSession.phone : jobForm.clientPhone || ''
+    );
     if (!activePhone) return [];
-    return jobs.filter((j) => j.clientPhone.replace(/\s+/g, '').trim() === activePhone);
+    return jobs.filter((j) => normPhone(j.clientPhone) === activePhone);
   }, [jobs, isClientLoggedIn, clientSession.phone, jobForm.clientPhone]);
 
   const filteredClientJobs = useMemo(() => {
@@ -942,10 +1126,6 @@ export default function App() {
       }, 0),
     [transactions]
   );
-
-  // ==========================================================================
-  // KLIENTO UŽKLAUSOS + SMS PATVIRTINIMAS + MEISTRO PASIRINKIMAS
-  // ==========================================================================
 
   const handleJobPhoto1Change = (e) => {
     const file = e.target.files && e.target.files[0];
@@ -1012,7 +1192,7 @@ export default function App() {
     }
   };
 
-  const handleVerifyClientJobSmsSubmit = (e) => {
+  const handleVerifyClientJobSmsSubmit = async (e) => {
     e.preventDefault();
     if (!pendingClientJobData) return;
 
@@ -1021,10 +1201,12 @@ export default function App() {
       return;
     }
 
+    const nowMs = Date.now();
     const createdJob = {
       ...pendingClientJobData,
-      id: `j-${Date.now()}`,
-      createdAtMs: Date.now(),
+      id: `j-${nowMs}`,
+      supabaseId: null,
+      createdAtMs: nowMs,
       createdAt: 'Ką tik',
       status: 'laukiama_pasiulymu',
       selectedMasterId: null,
@@ -1032,7 +1214,17 @@ export default function App() {
     };
 
     setJobs((prev) => [createdJob, ...prev]);
-saveUzklausaToSupabase(createdJob);
+    const savedRow = await saveUzklausaToSupabase(createdJob, notify);
+    if (savedRow && savedRow.id !== undefined) {
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === createdJob.id
+            ? { ...j, id: `sb-${savedRow.id}`, supabaseId: savedRow.id }
+            : j
+        )
+      );
+    }
+
     setClientSession({
       name: createdJob.clientName || 'Klientas',
       phone: createdJob.clientPhone
@@ -1071,6 +1263,10 @@ saveUzklausaToSupabase(createdJob);
   };
 
   const handleClientDeleteJob = (jobId) => {
+    const target = jobs.find((j) => j.id === jobId);
+    if (target && target.supabaseId != null) {
+      deleteUzklausaFromSupabase(target.supabaseId);
+    }
     setJobs((prev) => prev.filter((j) => j.id !== jobId));
     if (selectedMasterJobId === jobId) {
       setSelectedMasterJobId(null);
@@ -1180,10 +1376,6 @@ saveUzklausaToSupabase(createdJob);
     notify('Atsiliepimas sėkmingai pridėtas!');
   };
 
-  // ==========================================================================
-  // „TAPTI MEISTRU“ + SMS KODO PATVIRTINIMAS
-  // ==========================================================================
-
   const openBecomeMasterModal = () => {
     setMasterRegForm({
       name: '',
@@ -1224,7 +1416,9 @@ saveUzklausaToSupabase(createdJob);
     }
     const phoneBlock = getPhoneBlock(masterRegForm.phone);
     if (phoneBlock) {
-      setSmsError(`Su šiuo telefono numeriu neseniai ištrinta paskyra. Registruotis galima bus po ${phoneBlock.daysLeft} d.`);
+      setSmsError(
+        `Su šiuo telefono numeriu neseniai ištrinta paskyra. Registruotis galima bus po ${phoneBlock.daysLeft} d.`
+      );
       return;
     }
     const code = String(Math.floor(1000 + Math.random() * 9000));
@@ -1238,7 +1432,9 @@ saveUzklausaToSupabase(createdJob);
   const completeMasterRegistration = () => {
     const phoneBlock = getPhoneBlock(masterRegForm.phone);
     if (phoneBlock) {
-      setSmsError(`Su šiuo telefono numeriu neseniai ištrinta paskyra. Registruotis galima bus po ${phoneBlock.daysLeft} d.`);
+      setSmsError(
+        `Su šiuo telefono numeriu neseniai ištrinta paskyra. Registruotis galima bus po ${phoneBlock.daysLeft} d.`
+      );
       setSmsStep('form');
       return;
     }
@@ -1288,10 +1484,6 @@ saveUzklausaToSupabase(createdJob);
     }
     completeMasterRegistration();
   };
-
-  // ==========================================================================
-  // MEISTRO KABINETO VEIKSMAI
-  // ==========================================================================
 
   const handleMasterAvatarUpload = (e) => {
     if (!currentMaster) return;
@@ -1368,24 +1560,32 @@ saveUzklausaToSupabase(createdJob);
     const key = normPhone(phone);
     if (!key) return null;
     const entry = deletedMasters.find(
-      (e) => normPhone(e.master.phone) === key && Date.now() - e.deletedAt < DELETION_GRACE_MS
+      (e) =>
+        normPhone(e.master.phone) === key && Date.now() - e.deletedAt < DELETION_GRACE_MS
     );
     if (!entry) return null;
-    return { daysLeft: Math.max(1, Math.ceil((entry.deletedAt + DELETION_GRACE_MS - Date.now()) / DAY_MS)) };
+    return {
+      daysLeft: Math.max(1, Math.ceil((entry.deletedAt + DELETION_GRACE_MS - Date.now()) / DAY_MS))
+    };
   };
 
   const softDeleteMaster = (masterId, deletedBy) => {
     const target = masters.find((m) => m.id === masterId);
     if (!target) return;
     const jobSnapshots = jobs
-      .filter((j) => j.selectedMasterId === masterId || j.offers.some((o) => o.masterId === masterId))
+      .filter(
+        (j) => j.selectedMasterId === masterId || j.offers.some((o) => o.masterId === masterId)
+      )
       .map((j) => ({
         jobId: j.id,
         status: j.status,
         selectedMasterId: j.selectedMasterId,
         offers: j.offers.filter((o) => o.masterId === masterId)
       }));
-    setDeletedMasters((prev) => [{ master: target, deletedAt: Date.now(), deletedBy, jobSnapshots }, ...prev]);
+    setDeletedMasters((prev) => [
+      { master: target, deletedAt: Date.now(), deletedBy, jobSnapshots },
+      ...prev
+    ]);
   };
 
   const handleRestoreMaster = (masterId) => {
@@ -1396,8 +1596,14 @@ saveUzklausaToSupabase(createdJob);
       prev.map((j) => {
         const snap = entry.jobSnapshots.find((x) => x.jobId === j.id);
         if (!snap) return j;
-        const offers = [...j.offers, ...snap.offers.filter((o) => !j.offers.some((x) => x.masterId === o.masterId))];
-        const canReselect = snap.selectedMasterId === masterId && !j.selectedMasterId && j.status === 'laukiama_pasiulymu';
+        const offers = [
+          ...j.offers,
+          ...snap.offers.filter((o) => !j.offers.some((x) => x.masterId === o.masterId))
+        ];
+        const canReselect =
+          snap.selectedMasterId === masterId &&
+          !j.selectedMasterId &&
+          j.status === 'laukiama_pasiulymu';
         return {
           ...j,
           offers,
@@ -1431,12 +1637,16 @@ saveUzklausaToSupabase(createdJob);
 
     if (remainingMasters.length > 0) {
       setCurrentMasterId(remainingMasters[0].id);
-      notify(`Meistro paskyra „${targetName}“ ištrinta. Su tuo pačiu telefono numeriu vėl registruotis bus galima po 30 d.`);
+      notify(
+        `Meistro paskyra „${targetName}“ ištrinta. Su tuo pačiu telefono numeriu vėl registruotis bus galima po 30 d.`
+      );
     } else {
       setCurrentMasterId('');
       setIsMasterLoggedIn(false);
       setActiveView('home');
-      notify(`Meistro paskyra „${targetName}“ ištrinta. Su tuo pačiu telefono numeriu vėl registruotis bus galima po 30 d. Grįžote į pagrindinį puslapį.`);
+      notify(
+        `Meistro paskyra „${targetName}“ ištrinta. Su tuo pačiu telefono numeriu vėl registruotis bus galima po 30 d. Grįžote į pagrindinį puslapį.`
+      );
     }
   };
 
@@ -1643,7 +1853,7 @@ saveUzklausaToSupabase(createdJob);
       topic: 'Bendras klausimas',
       message: ''
     });
-    notify(`Žinutė išsiųsta administratoriui!`);
+    notify('Žinutė išsiųsta administratoriui!');
   };
 
   const handleAdminReplyToSupport = (e, msgId) => {
@@ -1676,10 +1886,6 @@ saveUzklausaToSupabase(createdJob);
     notify('Žinutė pašalinta.');
   };
 
-  // ==========================================================================
-  // ADMINISTRATORIAUS VEIKSMAI
-  // ==========================================================================
-
   const handleApproveMaster = (masterId) => {
     setMasters((prev) =>
       prev.map((m) =>
@@ -1694,7 +1900,9 @@ saveUzklausaToSupabase(createdJob);
       prev.map((m) => {
         if (m.id !== masterId) return m;
         const nextBlocked = m.status !== 'uzblokuotas';
-        notify(nextBlocked ? `Meistras ${m.name} užblokuotas.` : `Meistras ${m.name} atblokuotas.`);
+        notify(
+          nextBlocked ? `Meistras ${m.name} užblokuotas.` : `Meistras ${m.name} atblokuotas.`
+        );
         return {
           ...m,
           status: nextBlocked ? 'uzblokuotas' : 'patvirtintas'
@@ -1721,7 +1929,9 @@ saveUzklausaToSupabase(createdJob);
     if (profileModalMasterId === masterId) {
       setProfileModalMasterId(null);
     }
-    notify(`Meistras ${target ? target.name : ''} perkeltas į ištrintas paskyras (30 d. galima atkurti).`);
+    notify(
+      `Meistras ${target ? target.name : ''} perkeltas į ištrintas paskyras (30 d. galima atkurti).`
+    );
   };
 
   const handleAdminAdjustBalance = (masterId, deltaAmount) => {
@@ -1784,6 +1994,10 @@ saveUzklausaToSupabase(createdJob);
   };
 
   const handleAdminDeleteJob = (jobId) => {
+    const target = jobs.find((j) => j.id === jobId);
+    if (target && target.supabaseId != null) {
+      deleteUzklausaFromSupabase(target.supabaseId);
+    }
     setJobs((prev) => prev.filter((j) => j.id !== jobId));
     if (selectedMasterJobId === jobId) {
       setSelectedMasterJobId(null);
@@ -3678,32 +3892,32 @@ saveUzklausaToSupabase(createdJob);
               </button>
 
               <div className="flex flex-col items-end gap-1">
-              {!confirmDeleteMasterAccount ? (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteMasterAccount(true)}
-                  className="px-4 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold cursor-pointer"
-                >
-                  Ištrinti paskyrą
-                </button>
-              ) : (
-                <div className="flex items-center gap-2">
+                {!confirmDeleteMasterAccount ? (
                   <button
                     type="button"
-                    onClick={handleDeleteOwnMasterAccount}
-                    className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold cursor-pointer"
+                    onClick={() => setConfirmDeleteMasterAccount(true)}
+                    className="px-4 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-bold cursor-pointer"
                   >
-                    Patvirtinti ištrynimą
+                    Ištrinti paskyrą
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDeleteMasterAccount(false)}
-                    className="px-3 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
-                  >
-                    Atšaukti
-                  </button>
-                </div>
-              )}
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleDeleteOwnMasterAccount}
+                      className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold cursor-pointer"
+                    >
+                      Patvirtinti ištrynimą
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteMasterAccount(false)}
+                      className="px-3.5 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+                    >
+                      Atšaukti
+                    </button>
+                  </div>
+                )}
                 <p className="text-[10px] leading-snug text-slate-400 max-w-[230px] text-right">
                   (su tuo pačiu telefono numeriu vėl registruotis bus galima tik po 30 d.)
                 </p>
@@ -4188,8 +4402,9 @@ saveUzklausaToSupabase(createdJob);
           <div className="rounded-2xl border border-slate-200 bg-white p-5">
             <h2 className="text-base font-extrabold text-slate-900">Ištrintos paskyros</h2>
             <p className="mt-1 text-xs text-slate-500 leading-relaxed">
-              Ištrinta paskyra čia laikoma 30 dienų ir ją galima atkurti. Per tą laiką telefono numeris negali būti naudojamas naujai registracijai.
-              Jei per 30 d. nieko nedarote, paskyra automatiškai ištrinama visam laikui.
+              Ištrinta paskyra čia laikoma 30 dienų ir ją galima atkurti. Per tą laiką telefono numeris
+              negali būti naudojamas naujai registracijai. Jei per 30 d. nieko nedarote, paskyra
+              automatiškai ištrinama visam laikui.
             </p>
           </div>
           {deletedMasters.length === 0 ? (
@@ -4199,16 +4414,24 @@ saveUzklausaToSupabase(createdJob);
           ) : (
             <div className="space-y-3">
               {deletedMasters.map((entry) => {
-                const left = Math.max(0, Math.ceil((entry.deletedAt + DELETION_GRACE_MS - Date.now()) / DAY_MS));
+                const left = Math.max(
+                  0,
+                  Math.ceil((entry.deletedAt + DELETION_GRACE_MS - Date.now()) / DAY_MS)
+                );
                 return (
-                  <div key={entry.master.id} className="rounded-2xl border border-slate-200 bg-white p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                  <div
+                    key={entry.master.id}
+                    className="rounded-2xl border border-slate-200 bg-white p-5 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                  >
                     <div className="min-w-0">
                       <p className="font-extrabold text-slate-900">{entry.master.name}</p>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        {entry.master.city} • {entry.master.phone} • Balansas: {Number(entry.master.balance).toFixed(2)} €
+                        {entry.master.city} • {entry.master.phone} • Balansas:{' '}
+                        {Number(entry.master.balance).toFixed(2)} €
                       </p>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        Ištrynė: {entry.deletedBy} • {new Date(entry.deletedAt).toLocaleDateString('lt-LT')}
+                        Ištrynė: {entry.deletedBy} •{' '}
+                        {new Date(entry.deletedAt).toLocaleDateString('lt-LT')}
                       </p>
                       <span className="mt-2 inline-block px-2.5 py-1 rounded-full bg-amber-50 border border-amber-200 text-[11px] font-bold text-amber-800">
                         Automatiškai išsitrins po {left} d.
@@ -4225,8 +4448,12 @@ saveUzklausaToSupabase(createdJob);
                       <button
                         type="button"
                         onClick={() => {
-                          setDeletedMasters((prev) => prev.filter((e) => e.master.id !== entry.master.id));
-                          notify(`Praėjo 30 d.: paskyra „${entry.master.name}“ ištrinta visam laikui (demo).`);
+                          setDeletedMasters((prev) =>
+                            prev.filter((e) => e.master.id !== entry.master.id)
+                          );
+                          notify(
+                            `Praėjo 30 d.: paskyra „${entry.master.name}“ ištrinta visam laikui (demo).`
+                          );
                         }}
                         className="px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-[11px] font-bold cursor-pointer"
                       >
@@ -4439,7 +4666,7 @@ saveUzklausaToSupabase(createdJob);
   );
 
   // ==========================================================================
-  // MODALAI (PRISIJUNGIMAS, SMS PATVIRTINIMAS, PROFILIAI, ATSILIEPIMAI, TEISĖ)
+  // MODALAI
   // ==========================================================================
 
   const renderModals = () => (
@@ -5519,51 +5746,61 @@ saveUzklausaToSupabase(createdJob);
       </div>
 
       {toast && (
-        <div className="fixed bottom-20 sm:bottom-5 right-4 left-4 sm:left-auto z-50 max-w-sm sm:ml-auto">
-          <div
-            className={`px-4 py-3 rounded-2xl shadow-xl border text-xs sm:text-sm font-bold flex items-center gap-2.5 ${
-              toast.type === 'error'
-                ? 'bg-red-950 text-white border-red-700'
-                : 'bg-slate-900 text-white border-slate-700'
-            }`}
-          >
-            <span
-              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                toast.type === 'error' ? 'bg-red-400' : 'bg-emerald-400'
-              }`}
-            />
-            <span>{toast.message}</span>
-          </div>
+        <div
+          className={`fixed bottom-20 sm:bottom-6 right-4 sm:right-6 z-50 max-w-sm rounded-2xl px-4 py-3 text-xs sm:text-sm font-bold shadow-xl border ${
+            toast.type === 'error'
+              ? 'bg-red-600 text-white border-red-700'
+              : 'bg-slate-900 text-white border-slate-800'
+          }`}
+        >
+          {toast.message}
         </div>
       )}
     </div>
   );
 }
 
-// ============================================================================
-// SLAPUKŲ PRANEŠIMAS IR NUSTATYMAI
-// ============================================================================
 function CookieBanner({ onAcceptAll, onRejectAll, onSettings, onPolicy }) {
   return (
-    <div className="fixed bottom-3 left-3 right-3 sm:left-auto sm:right-4 sm:max-w-md z-[60] bg-white rounded-2xl border border-slate-200 shadow-2xl p-5 space-y-4">
-      <div className="space-y-1.5">
-        <p className="text-sm font-extrabold text-slate-900">Mes naudojame slapukus</p>
-        <p className="text-xs text-slate-600 leading-relaxed">
-          Būtinieji slapukai veikia visada. Funkcinius ir analitinius įjungsime tik jums sutikus. Pasirinkimą galite pakeisti bet kada.{' '}
-          <button type="button" onClick={onPolicy} className="underline text-blue-700 font-semibold cursor-pointer">
-            Slapukų politika
-          </button>
-        </p>
-      </div>
-      <div className="flex flex-col sm:flex-row gap-2">
-        <button type="button" onClick={onRejectAll} className="flex-1 px-4 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold cursor-pointer">
+    <div
+      role="region"
+      aria-label="Slapukų pranešimas"
+      className="fixed bottom-16 sm:bottom-4 left-4 right-4 sm:left-auto sm:right-4 z-50 max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl space-y-3"
+    >
+      <div className="text-sm font-black text-slate-900">Slapukai svetainėje</div>
+      <p className="text-xs text-slate-600 leading-relaxed">
+        Naudojame būtinus slapukus svetainės veikimui, o su jūsų sutikimu – funkcinius ir
+        analitinius slapukus.{' '}
+        <button
+          type="button"
+          onClick={onPolicy}
+          className="font-bold text-blue-600 underline hover:text-blue-700 cursor-pointer"
+        >
+          Slapukų politika
+        </button>
+        .
+      </p>
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <button
+          type="button"
+          onClick={onAcceptAll}
+          className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold cursor-pointer"
+        >
+          Sutinku su visais
+        </button>
+        <button
+          type="button"
+          onClick={onRejectAll}
+          className="px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold cursor-pointer"
+        >
           Tik būtinieji
         </button>
-        <button type="button" onClick={onSettings} className="flex-1 px-4 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold cursor-pointer">
+        <button
+          type="button"
+          onClick={onSettings}
+          className="px-3.5 py-2 rounded-xl text-slate-600 hover:bg-slate-100 text-xs font-bold cursor-pointer"
+        >
           Nustatymai
-        </button>
-        <button type="button" onClick={onAcceptAll} className="flex-1 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold cursor-pointer">
-          Priimti visus
         </button>
       </div>
     </div>
@@ -5571,58 +5808,102 @@ function CookieBanner({ onAcceptAll, onRejectAll, onSettings, onPolicy }) {
 }
 
 function CookieSettingsModal({ initial, onSave, onClose, onPolicy }) {
-  const [functional, setFunctional] = useState(Boolean(initial && initial.functional));
-  const [analytics, setAnalytics] = useState(Boolean(initial && initial.analytics));
-  const rows = [
-    { key: 'necessary', title: 'Būtinieji', text: 'Reikalingi svetainės veikimui, saugumui ir jūsų slapukų pasirinkimui išsaugoti. Jų išjungti negalima.', on: true, locked: true },
-    { key: 'functional', title: 'Funkciniai', text: 'Prisimena jūsų nustatymus, pvz., pasirinktą miestą ir kitus patogumo pasirinkimus.', on: functional, set: setFunctional },
-    { key: 'analytics', title: 'Analitiniai', text: 'Padeda suprasti, kaip naudojamasi svetaine, ir ją tobulinti. Duomenys naudojami apibendrintai.', on: analytics, set: setAnalytics }
-  ];
+  const [functional, setFunctional] = useState(Boolean(initial?.functional));
+  const [analytics, setAnalytics] = useState(Boolean(initial?.analytics));
+
   return (
-    <div onClick={onClose} className="fixed inset-0 z-[70] bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4">
-      <div onClick={(e) => e.stopPropagation()} className="bg-white rounded-3xl border border-slate-200 max-w-lg w-full p-6 sm:p-7 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
-        <div className="flex items-start justify-between gap-4">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl border border-slate-200 max-w-md w-full p-6 shadow-2xl space-y-4"
+      >
+        <div className="flex items-start justify-between gap-3">
           <div>
             <h2 className="text-lg font-black text-slate-900">Slapukų nustatymai</h2>
-            <p className="text-xs text-slate-500 mt-1">
-              Pasirinkite, kuriuos slapukus leidžiate.{' '}
-              <button type="button" onClick={onPolicy} className="underline text-blue-700 font-semibold cursor-pointer">Slapukų politika</button>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Pasirinkite, kokius neprivalomus slapukus leidžiate naudoti.
             </p>
           </div>
-          <button type="button" onClick={onClose} className="p-2 rounded-xl hover:bg-slate-100 text-slate-500 cursor-pointer">
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 rounded-xl hover:bg-slate-100 text-slate-500 cursor-pointer"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
-        <div className="space-y-3">
-          {rows.map((r) => (
-            <div key={r.key} className="flex items-start justify-between gap-4 p-4 rounded-2xl border border-slate-200">
-              <div>
-                <p className="text-sm font-extrabold text-slate-900">{r.title}</p>
-                <p className="text-xs text-slate-600 mt-1 leading-relaxed">{r.text}</p>
+
+        <div className="space-y-2.5 text-xs">
+          <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 flex items-center justify-between gap-3">
+            <div>
+              <div className="font-extrabold text-slate-900">Būtinieji slapukai</div>
+              <div className="text-slate-500 mt-0.5">
+                Reikalingi pagrindinėms funkcijoms ir saugumui. Visada aktyvūs.
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={r.on}
-                aria-label={r.title}
-                disabled={r.locked}
-                onClick={() => r.set && r.set(!r.on)}
-                className={`relative shrink-0 w-11 h-6 rounded-full transition ${r.on ? 'bg-blue-600' : 'bg-slate-300'} ${r.locked ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
-              >
-                <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${r.on ? 'translate-x-5' : ''}`} />
-              </button>
             </div>
-          ))}
+            <span className="font-bold text-slate-500 shrink-0">Aktyvūs</span>
+          </div>
+
+          <label className="rounded-2xl border border-slate-200 p-3.5 flex items-center justify-between gap-3 cursor-pointer">
+            <div>
+              <div className="font-extrabold text-slate-900">Funkciniai slapukai</div>
+              <div className="text-slate-500 mt-0.5">
+                Prisimena jūsų nustatymus ir pasirinkimus.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={functional}
+              onChange={(e) => setFunctional(e.target.checked)}
+              className="h-4 w-4 accent-blue-600 cursor-pointer"
+            />
+          </label>
+
+          <label className="rounded-2xl border border-slate-200 p-3.5 flex items-center justify-between gap-3 cursor-pointer">
+            <div>
+              <div className="font-extrabold text-slate-900">Analitiniai slapukai</div>
+              <div className="text-slate-500 mt-0.5">
+                Padeda suprasti lankomumą ir tobulinti svetainę.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={analytics}
+              onChange={(e) => setAnalytics(e.target.checked)}
+              className="h-4 w-4 accent-blue-600 cursor-pointer"
+            />
+          </label>
         </div>
-        <div className="flex flex-col sm:flex-row gap-2">
-          <button type="button" onClick={() => onSave({ functional: false, analytics: false })} className="flex-1 px-4 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold cursor-pointer">
-            Tik būtinieji
+
+        <div className="text-xs text-slate-500">
+          Daugiau informacijos:{' '}
+          <button
+            type="button"
+            onClick={onPolicy}
+            className="font-bold text-blue-600 underline cursor-pointer"
+          >
+            Slapukų politika
           </button>
-          <button type="button" onClick={() => onSave({ functional, analytics })} className="flex-1 px-4 py-2.5 rounded-xl border border-blue-600 text-blue-700 hover:bg-blue-50 text-xs font-extrabold cursor-pointer">
+          .
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => onSave({ functional: false, analytics: false })}
+            className="px-3.5 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-bold cursor-pointer"
+          >
+            Atmesti neprivalomus
+          </button>
+          <button
+            type="button"
+            onClick={() => onSave({ functional, analytics })}
+            className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold cursor-pointer"
+          >
             Išsaugoti pasirinkimą
-          </button>
-          <button type="button" onClick={() => onSave({ functional: true, analytics: true })} className="flex-1 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold cursor-pointer">
-            Priimti visus
           </button>
         </div>
       </div>
