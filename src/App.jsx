@@ -14,7 +14,32 @@ import {
   HelpCircle,
   Menu
 } from 'lucide-react';
+import { supabase } from './supabase';
 
+async function saveUzklausaToSupabase(jobObj) {
+  try {
+    const { error } = await supabase.from('uzklausos').insert([
+      {
+        vardas: jobObj.clientName || 'Klientas',
+        telefonas: jobObj.clientPhone || '',
+        el_pastas: null,
+        paslauga:
+          jobObj.category === 'Kita' && jobObj.customCategoryText
+            ? jobObj.customCategoryText
+            : jobObj.category || null,
+        zinute: `${jobObj.title ? jobObj.title + ' — ' : ''}${jobObj.description || ''}${
+          jobObj.city ? ` (${jobObj.city}${jobObj.district ? ', ' + jobObj.district : ''})` : ''
+        }`,
+        busena: 'nauja'
+      }
+    ]);
+    if (error) {
+      console.error('Nepavyko įrašyti į Supabase užklausos:', error);
+    }
+  } catch (err) {
+    console.error('Klaida siunčiant į Supabase:', err);
+  }
+}
 // ============================================================================
 // PRADINIAI DUOMENYS (MVP PROTOTIPAS)
 // ============================================================================
@@ -1007,6 +1032,7 @@ export default function App() {
     };
 
     setJobs((prev) => [createdJob, ...prev]);
+saveUzklausaToSupabase(createdJob);
     setClientSession({
       name: createdJob.clientName || 'Klientas',
       phone: createdJob.clientPhone
